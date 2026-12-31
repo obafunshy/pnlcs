@@ -56,7 +56,7 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
             || ! is_array($url)
             || ! in_array($url['scheme'] ?? '', ['http', 'https'], true)
             || ! in_array($url['host'] ?? '', ['127.0.0.1', 'localhost'], true)
-            || ! in_array(request()->getHost(), ['127.0.0.1', 'localhost'], true)) {
+            || (! app()->runningInConsole() && ! in_array(request()->getHost(), ['127.0.0.1', 'localhost'], true))) {
             return null;
         }
 
@@ -187,6 +187,31 @@ HTML;
         return ['success' => false, 'message' => 'Could not start the test checkout. No payment recorded.'];
     }
 
+    /**
+     * Confirm the same invariant for both verification endpoints. Return the
+     * canonical provider id only for an exact, successful sandbox payment.
+     */
+    private function confirmedId(array $payload, object $attempt): ?string
+    {
+        $data = $payload['data'] ?? null;
+        if (! is_array($data)) {
+            return null;
+        }
+        $rawId = $data['id'] ?? null;
+        $id = is_int($rawId) || is_string($rawId) ? (string) $rawId : '';
+        $minor = (int) $attempt->amount_minor;
+
+        return ($payload['status'] ?? null) === 'success'
+            && ($data['status'] ?? null) === 'successful'
+            && preg_match('/\A[1-9][0-9]{0,29}\z/', $id)
+            && ($data['tx_ref'] ?? null) === $attempt->reference
+            && ($data['currency'] ?? null) === 'NGN'
+            && $attempt->currency === 'NGN'
+            && $minor > 0
+            && self::minorAmount($data['amount'] ?? null) === $minor
+            ? $id : null;
+    }
+
     public function verify(string $id, object $attempt): bool
     {
         $key = $this->testKey();
@@ -198,16 +223,61 @@ HTML;
             $response = Http::withToken($key)->acceptJson()
                 ->withOptions(['allow_redirects' => false])->connectTimeout(5)->timeout(15)
                 ->get(self::API.'/transactions/'.$id.'/verify');
+            $payload = $response->json();
 
-            return $response->successful()
-                && $response->json('status') === 'success'
-                && $response->json('data.status') === 'successful'
-                && (string) $response->json('data.id') === $id
-                && $response->json('data.tx_ref') === $attempt->reference
-                && $response->json('data.currency') === $attempt->currency
-                && self::minorAmount($response->json('data.amount')) === (int) $attempt->amount_minor;
+            return $response->successful() && is_array($payload)
+                && $this->confirmedId($payload, $attempt) === $id;
         } catch (\Throwable) {
             return false;
+        }
+    }
+
+    /**
+     * Look up only an attempt we originally created, not a list of the
+     * merchant's payments. Unknown, cancelled, pending and failed are never
+     * proof of payment. An ambiguous successful response requires review.
+     *
+     * @return array{status: string, id?: string}
+     */
+    public function verifyByReference(object $attempt): array
+    {
+        $key = $this->testKey();
+        if ($key === null || ! preg_match('/\ACWS-PNLCS-T-[0-9a-f-]{36}\z/', $attempt->reference)) {
+            return ['status' => 'blocked'];
+        }
+
+        try {
+            $response = Http::withToken($key)->acceptJson()
+                ->withOptions(['allow_redirects' => false])->connectTimeout(5)->timeout(15)
+                ->get(self::API.'/transactions/verify_by_reference', ['tx_ref' => $attempt->reference]);
+            $payload = $response->json();
+
+            $message = is_array($payload) && is_string($payload['message'] ?? null)
+                ? strtolower($payload['message']) : '';
+            // Flutterwave may report a missing transaction as an API error
+            // rather than a 404. Neither is evidence of a completed payment.
+            if ($response->status() === 404
+                || (in_array($response->status(), [200, 400, 404], true)
+                    && ($payload['status'] ?? null) === 'error'
+                    && preg_match('/(?:no transaction|transaction.*not found|transaction.*was not found)/', $message))) {
+                return ['status' => 'not_confirmed'];
+            }
+
+            if (! $response->successful() || ! is_array($payload) || ($payload['status'] ?? null) !== 'success') {
+                return ['status' => 'provider_error'];
+            }
+
+            if (($payload['data']['status'] ?? null) !== 'successful') {
+                return ['status' => 'not_confirmed'];
+            }
+
+            $id = $this->confirmedId($payload, $attempt);
+
+            return $id === null
+                ? ['status' => 'review_required']
+                : ['status' => 'verified', 'id' => $id];
+        } catch (\Throwable) {
+            return ['status' => 'provider_error'];
         }
     }
 
