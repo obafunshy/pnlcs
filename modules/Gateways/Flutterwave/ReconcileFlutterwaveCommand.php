@@ -39,8 +39,13 @@ class ReconcileFlutterwaveCommand extends Command
         if ($invoice !== null) {
             $query->where('invoice_id', $invoice);
         }
+        $heldQuery = (clone $query)->where('status', 'review_required');
+        // Held attempts remain visible, but are not sent back to the
+        // provider or automatically settled by a later reconciliation.
         if (! $includeRecorded) {
             $query->whereIn('status', ['created', 'checkout_created', 'start_uncertain', 'verified']);
+        } else {
+            $query->where('status', '!=', 'review_required');
         }
 
         $attempts = $query->orderBy('id')->limit($limit)->get(['id', 'invoice_id', 'reference']);
@@ -60,7 +65,14 @@ class ReconcileFlutterwaveCommand extends Command
             $this->warn('Check remaining attempts with an explicit invoice filter or a higher limit.');
         }
 
-        return isset($counts['review_required']) || isset($counts['provider_error']) || isset($counts['blocked'])
+        $held = $heldQuery->count();
+        $this->line("Held for manual review: {$held}");
+        if ($held > 0) {
+            $this->warn('Open '.rtrim((string) config('app.url'), '/').'/admin/config/flutterwave/reviews');
+        }
+
+        return $held > 0 || isset($counts['review_required']) || isset($counts['provider_error'])
+            || isset($counts['blocked']) || isset($counts['retry_required'])
             ? self::FAILURE : self::SUCCESS;
     }
 }

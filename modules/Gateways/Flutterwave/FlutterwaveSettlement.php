@@ -41,8 +41,17 @@ class FlutterwaveSettlement
                     return 'blocked';
                 }
 
+                // Once held, never auto-apply this payment later, even if
+                // somebody reopens or changes the invoice.
+                if ($attempt->status === 'review_required') {
+                    return 'review_required';
+                }
+
                 if ($id === null) {
                     $verification = $this->module->verifyByReference($attempt);
+                    if ($verification['status'] === 'review_required') {
+                        return $this->hold($ref, null, 'provider_response_mismatch', $apply);
+                    }
                     if ($verification['status'] !== 'verified') {
                         return $verification['status'];
                     }
@@ -53,7 +62,11 @@ class FlutterwaveSettlement
 
                 // Verify against the same local reference even on retries.
                 if ($attempt->provider_transaction_id !== null && (string) $attempt->provider_transaction_id !== $id) {
-                    return 'review_required';
+                    return $this->hold($ref, $id, 'provider_id_conflict', $apply);
+                }
+                if (DB::table('flutterwave_attempts')->where('provider_transaction_id', $id)
+                    ->where('reference', '!=', $ref)->exists()) {
+                    return $this->hold($ref, $id, 'provider_id_conflict', $apply);
                 }
 
                 $transactionId = 'test:'.$id;
@@ -65,7 +78,7 @@ class FlutterwaveSettlement
                         || (int) $existing->client_id !== (int) $invoice->client_id
                         || FlutterwaveModule::minorAmount($existing->amount_in) !== (int) $attempt->amount_minor
                         || (float) $existing->amount_out !== 0.0) {
-                        return 'review_required';
+                        return $this->hold($ref, $id, 'ledger_mismatch', $apply);
                     }
 
                     if ($apply && $attempt->status !== 'recorded') {
@@ -78,10 +91,12 @@ class FlutterwaveSettlement
                 }
 
                 // Never silently turn a changed/closed test invoice into credit.
-                if ($attempt->status === 'recorded'
-                    || ! $this->module->isPayableTestInvoice($invoice)
+                if ($attempt->status === 'recorded') {
+                    return $this->hold($ref, $id, 'recorded_ledger_missing', $apply);
+                }
+                if (! $this->module->isPayableTestInvoice($invoice)
                     || FlutterwaveModule::minorAmount($invoice->amountDue()) !== (int) $attempt->amount_minor) {
-                    return 'review_required';
+                    return $this->hold($ref, $id, 'invoice_balance_changed', $apply);
                 }
 
                 if (! $apply) {
@@ -102,7 +117,7 @@ class FlutterwaveSettlement
                 ]);
 
                 if (! ($result['success'] ?? false)) {
-                    return 'review_required';
+                    return $this->hold($ref, $id, 'payment_apply_rejected', $apply);
                 }
 
                 $recorded = Transaction::where('gateway', 'flutterwave')
@@ -112,7 +127,7 @@ class FlutterwaveSettlement
                     ->where('amount_in', $amount)->where('amount_out', 0)->exists();
 
                 if (! $recorded) {
-                    return 'review_required';
+                    return $this->hold($ref, $id, 'ledger_not_confirmed', $apply);
                 }
 
                 DB::table('flutterwave_attempts')->where('reference', $ref)->update([
@@ -122,8 +137,25 @@ class FlutterwaveSettlement
                 return 'recorded';
             });
         } catch (\Throwable) {
-            // Never log a raw provider payload or secret key.
-            return 'review_required';
+            // A timeout or database error is retryable; do not invent proof
+            // of payment or move an unknown attempt to a permanent hold.
+            // An already-written ledger row is recognised on the next pass.
+            return 'retry_required';
         }
+    }
+
+    /** Persist a manual-review hold only on an explicit apply/callback. */
+    private function hold(string $ref, ?string $providerId, string $reason, bool $apply): string
+    {
+        if ($apply) {
+            DB::table('flutterwave_attempts')->where('reference', $ref)->update([
+                'status' => 'review_required',
+                'review_reason' => $reason,
+                'review_transaction_id' => $providerId,
+                'updated_at' => now(),
+            ]);
+        }
+
+        return 'review_required';
     }
 }

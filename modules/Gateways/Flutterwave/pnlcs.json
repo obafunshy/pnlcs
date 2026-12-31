@@ -3,7 +3,7 @@
     "type": "gateway",
     "class": "Modules\\Gateways\\Flutterwave\\FlutterwaveModule",
     "provider": "Modules\\Gateways\\Flutterwave\\FlutterwaveServiceProvider",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "display_name": "Flutterwave",
     "description": "Flutterwave V3 hosted checkout — local test mode only",
     "author": {"name": "Cowebplus Technologies"}

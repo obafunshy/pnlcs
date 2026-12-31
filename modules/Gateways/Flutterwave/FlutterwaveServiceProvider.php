@@ -10,6 +10,7 @@ class FlutterwaveServiceProvider extends ServiceProvider
     {
         $this->loadRoutesFrom(__DIR__.'/routes.php');
         $this->loadMigrationsFrom(__DIR__.'/migrations');
+        $this->loadViewsFrom(__DIR__.'/views', 'cowebplus-flutterwave');
 
         if ($this->app->runningInConsole()) {
             $this->commands([ReconcileFlutterwaveCommand::class]);
