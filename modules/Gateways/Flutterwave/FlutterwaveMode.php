@@ -9,6 +9,34 @@ final class FlutterwaveMode
     public const LIVE = 'live';
     public const LIVE_URL = 'https://billing.cowebplussolutions.com';
     public const PILOT_MAX_MINOR = 100000; // NGN 1,000.00 — one approved invoice.
+    public const MANUAL_MAX_MINOR = 10000000; // NGN 100,000.00 per manual invoice.
+    public const MANUAL_APPROVAL = 'Flutterwave payment approved';
+    public const MANUAL_PREFIX = 'CWS-PNLCS-L-M-';
+
+    /** Flags are intentionally mutually exclusive and default to off. */
+    public static function liveCheckoutScope(mixed $pilot, mixed $manual, string $mailer): ?string
+    {
+        if ($pilot === true && $manual === false && $mailer === 'log') {
+            return 'pilot';
+        }
+        if ($manual === true && $pilot === false && $mailer === 'smtp') {
+            return 'manual';
+        }
+        return null;
+    }
+
+    /** A standalone line in admin-authored invoice notes is the explicit approval. */
+    public static function hasManualApproval(string $notes): bool
+    {
+        $lines = preg_split('/\R/u', $notes);
+        return is_array($lines) && in_array(self::MANUAL_APPROVAL, array_map('trim', $lines), true);
+    }
+
+    public static function approvedManual(string $notes, ?int $minor): bool
+    {
+        return self::hasManualApproval($notes) && $minor !== null
+            && $minor > 0 && $minor <= self::MANUAL_MAX_MINOR;
+    }
 
     public static function context(string $environment, string $url, ?string $host, bool $secure, bool $debug): ?string
     {
@@ -56,7 +84,15 @@ final class FlutterwaveMode
             return false;
         }
 
-        return preg_match('/\A'.self::prefix($mode).'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/', $reference) === 1;
+        // Manual live references retain the live base prefix so existing
+        // reconciliation and review queries include both live scopes.
+        $suffix = $mode === self::LIVE ? '(?:M-)?' : '';
+        return preg_match('/\A'.self::prefix($mode).$suffix.'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/', $reference) === 1;
+    }
+
+    public static function isManualReference(string $reference): bool
+    {
+        return str_starts_with($reference, self::MANUAL_PREFIX) && self::acceptsReference(self::LIVE, $reference);
     }
 
     public static function acceptsCheckoutLink(string $mode, mixed $link): bool

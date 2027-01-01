@@ -7,6 +7,8 @@ use App\Contracts\ModuleConfigProviderInterface;
 use App\Models\Currency;
 use App\Models\GatewaySettings;
 use App\Models\Invoice;
+use App\Models\Order;
+use App\Models\Service;
 use App\Services\Module\ModuleRegistry;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -39,10 +41,10 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
             ],
             [
                 'name' => 'live_api_key',
-                'label' => 'Flutterwave V3 LIVE secret key (production pilot only)',
+                'label' => 'Flutterwave V3 LIVE secret key (production)',
                 'type' => 'password',
                 'required' => app()->environment('production'),
-                'description' => 'Separate FLWSECK- key. Live checkout is disabled until a specific pilot invoice and customer are approved in server configuration.',
+                'description' => 'Separate FLWSECK- key. Live checkout is disabled unless the operator explicitly enables pilot or approved manual invoices in server configuration.',
             ],
         ];
     }
@@ -109,15 +111,25 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
         return $mode !== null && FlutterwaveMode::acceptsReference($mode, $ref);
     }
 
+    public function liveScope(): ?string
+    {
+        return $this->mode() === FlutterwaveMode::LIVE ? FlutterwaveMode::liveCheckoutScope(
+            config('cowebplus_flutterwave.enabled', false),
+            config('cowebplus_flutterwave.manual_enabled', false),
+            (string) config('mail.default')
+        ) : null;
+    }
+
     public function isEnabled(): bool
     {
         $mode = $this->mode();
-        if ($mode === FlutterwaveMode::LIVE
-            && (config('cowebplus_flutterwave.enabled') !== true
-                || config('mail.default') !== 'log'
-                || ! filter_var(config('cowebplus_flutterwave.invoice_id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]])
-                || ! filter_var(config('cowebplus_flutterwave.client_email'), FILTER_VALIDATE_EMAIL))) {
-            return false;
+        if ($mode === FlutterwaveMode::LIVE) {
+            $scope = $this->liveScope();
+            if ($scope === null || ($scope === 'pilot'
+                && (! filter_var(config('cowebplus_flutterwave.invoice_id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]])
+                    || ! filter_var(config('cowebplus_flutterwave.client_email'), FILTER_VALIDATE_EMAIL)))) {
+                return false;
+            }
         }
 
         return $this->currentKey() !== null
@@ -170,26 +182,56 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
             && (float) $invoice->credit === 0.0;
     }
 
-    public function isEligibleInvoice(Invoice $invoice): bool
+    /** Manual payments cannot activate an order, renewal, or a suspended service. */
+    public function isManualInvoice(Invoice $invoice): bool
+    {
+        return $this->isLiveInvoice($invoice)
+            && strtolower((string) $invoice->client?->status) === 'active'
+            && ! $invoice->isProforma()
+            && empty($invoice->source_invoice_id)
+            && FlutterwaveMode::hasManualApproval((string) $invoice->notes)
+            && ! $invoice->items()->whereNotNull('rel_id')->where('rel_id', '!=', 0)->exists()
+            && ! Order::where('invoice_id', $invoice->id)->exists()
+            // InvoicePaid checks every suspended service of this client, not
+            // just the services listed on the invoice. Fail closed here.
+            && ! Service::where('client_id', $invoice->client_id)->where('status', 'suspended')->exists();
+    }
+
+    private function isManualScope(?string $reference): bool
+    {
+        // Settlement follows the issued reference, not today's checkout flag.
+        // Disabling checkout does not discard a successfully received payment.
+        return $reference !== null ? FlutterwaveMode::isManualReference($reference) : $this->liveScope() === 'manual';
+    }
+
+    public function isEligibleInvoice(Invoice $invoice, ?string $reference = null): bool
     {
         return match ($this->mode()) {
             FlutterwaveMode::TEST => $this->isTestInvoice($invoice),
-            FlutterwaveMode::LIVE => $this->isLiveInvoice($invoice),
+            FlutterwaveMode::LIVE => ($reference === null || $this->acceptsReference($reference))
+                && ($this->isManualScope($reference) ? $this->isManualInvoice($invoice) : $this->isLiveInvoice($invoice)),
             default => false,
         };
     }
 
-    public function isPayableInvoice(Invoice $invoice): bool
+    public function isPayableInvoice(Invoice $invoice, ?string $reference = null): bool
     {
         if ($this->mode() === FlutterwaveMode::TEST) {
             return $this->isPayableTestInvoice($invoice);
         }
 
         $minor = self::minorAmount($invoice->amountDue());
+        if ($this->mode() !== FlutterwaveMode::LIVE || ! $this->isEligibleInvoice($invoice, $reference)) {
+            return false;
+        }
+        if ($this->isManualScope($reference)) {
+            return in_array(strtolower((string) $invoice->status), ['unpaid', 'overdue'], true)
+                && ! $invoice->transactions()->exists()
+                && $minor === self::minorAmount($invoice->total)
+                && FlutterwaveMode::approvedManual((string) $invoice->notes, $minor);
+        }
 
-        return $this->mode() === FlutterwaveMode::LIVE
-            && $this->isLiveInvoice($invoice)
-            && in_array(strtolower((string) $invoice->status), ['unpaid', 'overdue', 'partially_paid'], true)
+        return in_array(strtolower((string) $invoice->status), ['unpaid', 'overdue', 'partially_paid'], true)
             && $minor !== null && $minor <= FlutterwaveMode::PILOT_MAX_MINOR;
     }
 
@@ -200,6 +242,12 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
         }
         if ($this->mode() === FlutterwaveMode::TEST) {
             return true;
+        }
+        if ($this->liveScope() === 'manual') {
+            return true;
+        }
+        if ($this->liveScope() !== 'pilot') {
+            return false;
         }
 
         // Pilot is a new manual invoice with no prior payment or credit.
@@ -238,10 +286,14 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
         }
 
         $live = $this->mode() === FlutterwaveMode::LIVE;
+        if ($live && DB::table('flutterwave_attempts')->where('invoice_id', $invoice->id)
+            ->where('reference', 'like', FlutterwaveMode::prefix(FlutterwaveMode::LIVE).'%')->exists()) {
+            return '<p>A checkout has already been started. Contact Cowebplus to reconcile it before paying again.</p>';
+        }
         $action = e(route($live ? 'cowebplus.flutterwave.live.capture' : 'cowebplus.flutterwave.capture', ['invoice' => $invoice->id]));
         $token = e(csrf_token());
         $display = e(number_format($invoice->amountDue(), 2, '.', ','));
-        $notice = $live ? 'Flutterwave live pilot — real money will be charged.' : 'Flutterwave sandbox — no real money.';
+        $notice = $live ? 'Secure Flutterwave checkout — real money will be charged.' : 'Flutterwave sandbox — no real money.';
         $button = $live ? 'Pay live' : 'Test payment';
 
         return <<<HTML
@@ -286,7 +338,7 @@ HTML;
                 $fresh = Invoice::whereKey($invoice->id)->lockForUpdate()->first();
                 if (! $fresh || ! $this->isEnabled() || ! $this->isCheckoutInvoice($fresh)
                     || self::minorAmount($fresh->amountDue()) !== $minor) {
-                    return ['success' => false, 'message' => 'Pilot invoice changed. Checkout was not started.'];
+                    return ['success' => false, 'message' => 'Invoice eligibility or balance changed. Checkout was not started.'];
                 }
                 if (DB::table('flutterwave_attempts')->where('invoice_id', $fresh->id)
                     ->where('reference', 'like', FlutterwaveMode::prefix(FlutterwaveMode::LIVE).'%')->exists()) {
@@ -306,7 +358,9 @@ HTML;
 
     private function reserveAttempt(Invoice $invoice, int $minor, string $mode): string
     {
-        $reference = FlutterwaveMode::prefix($mode).Str::uuid();
+        $prefix = $mode === FlutterwaveMode::LIVE && $this->liveScope() === 'manual'
+            ? FlutterwaveMode::MANUAL_PREFIX : FlutterwaveMode::prefix($mode);
+        $reference = $prefix.Str::uuid();
         DB::table('flutterwave_attempts')->insert([
             'reference' => $reference, 'invoice_id' => $invoice->id,
             'client_id' => $invoice->client_id, 'amount_minor' => $minor,

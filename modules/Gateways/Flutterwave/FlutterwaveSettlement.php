@@ -68,8 +68,7 @@ class FlutterwaveSettlement
 
                 // A successful live payment on a deleted/changed invoice is
                 // held, not lost and never turned into automatic credit.
-                if (! $invoice || (int) $attempt->client_id !== (int) $invoice->client_id
-                    || ! $this->module->isEligibleInvoice($invoice)) {
+                if (! $invoice || (int) $attempt->client_id !== (int) $invoice->client_id) {
                     return $this->hold($ref, $id, 'invoice_no_longer_eligible', $apply);
                 }
 
@@ -107,7 +106,13 @@ class FlutterwaveSettlement
                 if ($attempt->status === 'recorded') {
                     return $this->hold($ref, $id, 'recorded_ledger_missing', $apply);
                 }
-                if (! $this->module->isPayableInvoice($invoice)
+                // Guard the original checkout scope even if checkout is now off.
+                // Recognise an existing ledger row first; subsequent changes
+                // to a paid customer's services must not invalidate history.
+                if (! $this->module->isEligibleInvoice($invoice, $ref)) {
+                    return $this->hold($ref, $id, 'invoice_no_longer_eligible', $apply);
+                }
+                if (! $this->module->isPayableInvoice($invoice, $ref)
                     || FlutterwaveModule::minorAmount($invoice->amountDue()) !== (int) $attempt->amount_minor) {
                     return $this->hold($ref, $id, 'invoice_balance_changed', $apply);
                 }
