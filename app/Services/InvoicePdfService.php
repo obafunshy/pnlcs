@@ -84,6 +84,12 @@ class InvoicePdfService
      */
     private function logoFile(): string
     {
+        // Prefer the colour version on the light invoice document.
+        $colourLogo = public_path('branding/cowebplus-colour.png');
+        if (is_file($colourLogo)) {
+            return $colourLogo;
+        }
+
         foreach (['Logo', 'custom_logo_path'] as $key) {
             $web = trim((string) Setting::get($key, ''));
             if ($web === '' || str_contains($web, '..')) {

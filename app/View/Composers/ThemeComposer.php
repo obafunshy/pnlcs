@@ -31,11 +31,19 @@ class ThemeComposer
             // Silently fail
         }
 
+        // Keep the uploaded navigation logo on dark headers. A separately
+        // installed colour logo is used only for the customer's auth pages.
+        $customLogo = Setting::get('custom_logo_path', '');
+        if (str_starts_with($view->name(), 'client.auth.')
+            && is_file(public_path('branding/cowebplus-colour.png'))) {
+            $customLogo = '/branding/cowebplus-colour.png';
+        }
+
         $view->with([
             'themeCssVars'       => ThemeService::generateCssVariables($theme['colors']),
             'themeColors'        => $theme['colors'],
             'themeName'          => $theme['preset'],
-            'customLogo'         => Setting::get('custom_logo_path', ''),
+            'customLogo'         => $customLogo,
             'customFavicon'      => Setting::get('custom_favicon_path', ''),
             // White-label
             'brandName'          => $brandName ?: null,
