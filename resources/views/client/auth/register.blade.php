@@ -38,7 +38,7 @@
 <div class="register-box">
     <div class="login-logo">
         @if(!empty($customLogo))
-            <img src="{{ $customLogo }}" alt="{{ company_name() }}" style="max-height:48px; margin-bottom:8px;">
+            <img src="{{ $customLogo }}" alt="{{ company_name() }}" style="display:block; max-height:48px; max-width:100%; width:auto; margin:0 auto 8px;">
         @else
             <h1>{{ company_name() }}</h1>
         @endif
