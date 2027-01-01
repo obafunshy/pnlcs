@@ -542,6 +542,12 @@ class CartController extends Controller
                 ->withInput($request->except(['password', 'password_confirmation']));
         }
 
+        if ($request->input('payment_method') === 'flutterwave'
+            && ! array_key_exists('flutterwave', $this->getAvailablePaymentMethods())) {
+            return back()->withErrors(['payment_method' => 'Flutterwave is unavailable for this basket. Please select another payment method.'])
+                ->withInput($request->except(['password', 'password_confirmation']));
+        }
+
         // One order per press. A second submit while the first is still placing
         // (a double click, a reload of the spinning page) would place the same
         // basket again; it now finds the order on its way.
@@ -747,7 +753,24 @@ class CartController extends Controller
 
         // Switched on is not the same as ready: a gateway missing the keys it
         // authenticates with fails at the last step, after the order is placed.
-        $active = collect($registry->usableGateways());
+        $active = collect($registry->usableGateways())->reject(function (string $name) {
+            if ($name !== 'flutterwave') {
+                return false;
+            }
+            $module = app(\Modules\Gateways\Flutterwave\FlutterwaveModule::class);
+            if (! $module->commerceCheckoutEnabled()) {
+                return true;
+            }
+            $client = $this->currentClient();
+            if ($client && ($client->status !== \App\Enums\ClientStatus::Active
+                || (float) $client->credit > 0
+                || \App\Models\Currency::whereKey($client->currency_id)->value('code') !== 'NGN')) {
+                return true;
+            }
+            $cart = $this->cartService->getOrCreateCart($this->optionalClientId());
+
+            return ! $module->canCommerceCart($this->cartService->calculateTotal($cart));
+        });
 
         if ($active->isEmpty()) {
             return ['banktransfer' => __('messages.payment_method.bank_transfer')];

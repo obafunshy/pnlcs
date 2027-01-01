@@ -66,4 +66,32 @@
         <div style="padding:12px;">{{ $reviews->links() }}</div>
     @endif
 </div>
+@if($live)
+<div class="card" style="margin-top:20px;">
+    <div style="padding:12px 16px;font-weight:600;">Paid orders and renewals awaiting fulfilment ({{ $fulfilment->total() }})</div>
+    <div class="alert alert-info" style="margin:0 16px 12px;">
+        Payment is already recorded. Open the invoice, fulfil the actual hosting or domain work, then update the corresponding order, service status and verified renewal dates. Do not mark the invoice paid again. These rows disappear when the linked work is active and any paid renewal period has advanced.
+    </div>
+    <div style="overflow-x:auto;">
+        <table class="table">
+            <thead><tr><th>Invoice</th><th>Amount paid</th><th>Provider transaction</th><th>Paid at</th></tr></thead>
+            <tbody>
+                @forelse($fulfilment as $payment)
+                    <tr>
+                        <td><a href="{{ route('admin.invoices.show', $payment->invoice_id) }}">{{ $payment->invoice_num }}</a></td>
+                        <td>NGN {{ number_format($payment->amount_minor / 100, 2) }}</td>
+                        <td>{{ $payment->provider_transaction_id }}</td>
+                        <td>{{ $payment->date_paid }}</td>
+                    </tr>
+                @empty
+                    <tr><td colspan="4" style="padding:24px;text-align:center;">No paid orders or renewals awaiting fulfilment.</td></tr>
+                @endforelse
+            </tbody>
+        </table>
+    </div>
+    @if($fulfilment->hasPages())
+        <div style="padding:12px;">{{ $fulfilment->links() }}</div>
+    @endif
+</div>
+@endif
 @endsection

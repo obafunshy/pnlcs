@@ -5,6 +5,10 @@ namespace Modules\Gateways\Flutterwave;
 use App\Contracts\GatewayModuleInterface;
 use App\Contracts\ModuleConfigProviderInterface;
 use App\Models\Currency;
+use App\Models\Domain;
+use App\Models\Product;
+use App\Models\Setting;
+use App\Services\PaymentFeeService;
 use App\Models\GatewaySettings;
 use App\Models\Invoice;
 use App\Models\Order;
@@ -44,7 +48,7 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
                 'label' => 'Flutterwave V3 LIVE secret key (production)',
                 'type' => 'password',
                 'required' => app()->environment('production'),
-                'description' => 'Separate FLWSECK- key. Live checkout is disabled unless the operator explicitly enables pilot or approved manual invoices in server configuration.',
+                'description' => 'Separate FLWSECK- key. Live checkout is disabled unless the operator explicitly enables pilot, approved manual invoices or controlled hosting/domain checkout in server configuration.',
             ],
         ];
     }
@@ -116,7 +120,8 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
         return $this->mode() === FlutterwaveMode::LIVE ? FlutterwaveMode::liveCheckoutScope(
             config('cowebplus_flutterwave.enabled', false),
             config('cowebplus_flutterwave.manual_enabled', false),
-            (string) config('mail.default')
+            (string) config('mail.default'),
+            config('cowebplus_flutterwave.commerce_enabled', false)
         ) : null;
     }
 
@@ -197,6 +202,144 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
             && ! Service::where('client_id', $invoice->client_id)->where('status', 'suspended')->exists();
     }
 
+    public function commerceCheckoutEnabled(): bool
+    {
+        return $this->liveScope() === 'commerce' && $this->isEnabled()
+            && ! app(PaymentFeeService::class)->anyConfigured()
+            && trim((string) Setting::get('AutoApproveOrderEmails')) === ''
+            && (string) Setting::get('ProformaEnabled', '0') !== '1';
+    }
+
+    private function isSupportedProduct(?Product $product, bool $newOrder): bool
+    {
+        return $product !== null
+            && in_array((int) $product->id, $newOrder ? [1, 6] : [1, 6, 7], true)
+            && strtolower((string) $product->auto_setup) === 'manual';
+    }
+
+    private function isSupportedDomain(string $domain): bool
+    {
+        return preg_match('/\A[a-z0-9-]+\.(?:com|net|org)\z/i', $domain) === 1;
+    }
+
+    // Hide the option before an unsupported basket creates an unpaid order.
+    public function canCommerceCart(array $totals): bool
+    {
+        if (! $this->commerceCheckoutEnabled()
+            || ! FlutterwaveMode::commerceAmount(self::minorAmount($totals['total'] ?? null))
+            || (float) ($totals['discount'] ?? 0) !== 0.0
+            || empty($totals['items'])) {
+            return false;
+        }
+
+        foreach ($totals['items'] as $item) {
+            if (self::minorAmount($item['price'] ?? null) === null
+                || ! empty($item['addons']) || (float) ($item['setup_fee'] ?? 0) !== 0.0) {
+                return false;
+            }
+            if (($item['type'] ?? 'product') === 'domain') {
+                if (! $this->isSupportedDomain((string) ($item['domain'] ?? ''))
+                    || (int) ($item['years'] ?? 1) !== 1
+                    || strtolower((string) ($item['action'] ?? 'register')) !== 'register'
+                    || ! empty($item['privacy']) || ! empty($item['free_with'])) {
+                    return false;
+                }
+            } elseif (($item['type'] ?? 'product') !== 'product'
+                || ! $this->isSupportedProduct(Product::find($item['product_id'] ?? null), true)
+                || ! in_array(strtolower((string) ($item['billing_cycle'] ?? '')), ['monthly', 'annually'], true)
+                || ! empty($item['config_options']) || ! empty($item['app_slug'])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function isCommerceScope(?string $reference): bool
+    {
+        return $reference !== null ? FlutterwaveMode::isCommerceReference($reference) : $this->liveScope() === 'commerce';
+    }
+
+    /** Exact, full-price NGN invoices for manually fulfilled new orders or renewals. */
+    public function isCommerceInvoice(Invoice $invoice): bool
+    {
+        $client = $invoice->client;
+        $email = strtolower(trim((string) $client?->email));
+        if ($client?->status !== \App\Enums\ClientStatus::Active
+            || ! filter_var($email, FILTER_VALIDATE_EMAIL) || $email === self::TEST_EMAIL
+            || Currency::whereKey($client->currency_id)->value('code') !== 'NGN'
+            || strtoupper((string) shop_currency_code()) !== 'NGN'
+            || strtoupper((string) ($invoice->source_currency ?: shop_currency_code())) !== 'NGN'
+            || strtoupper((string) ($invoice->billing_currency ?: 'NGN')) !== 'NGN'
+            || ! in_array(strtolower((string) $invoice->payment_method), ['flutterwave', 'banktransfer'], true)
+            || $invoice->isCreditNote() || $invoice->isProforma() || ! empty($invoice->source_invoice_id)
+            || ! empty($invoice->import_ref) || (float) $invoice->credit !== 0.0
+            || app(PaymentFeeService::class)->anyConfigured()) {
+            return false;
+        }
+
+        $orders = Order::where('invoice_id', $invoice->id)->get();
+        if ($orders->count() > 1) {
+            return false;
+        }
+        $order = $orders->first();
+        if ($order && ((int) $order->client_id !== (int) $invoice->client_id
+            || strtolower((string) $order->status) !== 'pending' || $order->addons()->exists())) {
+            return false;
+        }
+
+        $items = $invoice->items()->get();
+        $seen = ['Hosting' => [], 'Domain' => []];
+        if ($items->isEmpty()) {
+            return false;
+        }
+
+        foreach ($items as $item) {
+            $type = (string) $item->type;
+            $id = (int) $item->rel_id;
+            $minor = self::minorAmount($item->amount);
+            if (! isset($seen[$type]) || $id <= 0 || in_array($id, $seen[$type], true)
+                || $minor === null || (int) ($item->qty ?? 1) !== 1) {
+                return false;
+            }
+            $seen[$type][] = $id;
+
+            $record = $type === 'Hosting' ? Service::find($id) : Domain::find($id);
+            if (! $record || (int) $record->client_id !== (int) $invoice->client_id
+                || strtolower((string) $record->status) !== ($order ? 'pending' : 'active')
+                || ($order && (int) $record->order_id !== (int) $order->id)) {
+                return false;
+            }
+            if ($type === 'Hosting') {
+                if (! $this->isSupportedProduct($record->product, $order !== null)
+                    || ! in_array(strtolower((string) $record->billing_cycle), ['monthly', 'annually'], true)
+                    || (! $order && ! $record->auto_renew)
+                    || $minor !== self::minorAmount($order ? $record->first_payment_amount : $record->amount)) {
+                    return false;
+                }
+            } else {
+                if (! $this->isSupportedDomain((string) $record->domain)
+                    || (int) $record->registration_period !== 1 || $record->included_with_service_id
+                    || ($order && (strtolower((string) $record->registrar) !== 'manual'
+                        || strtolower((string) $record->type) !== 'register' || $record->id_protection))
+                    || (! $order && (strtolower((string) $record->payment_method) === 'none'
+                        || $record->expiry_date?->toDateString() !== $record->next_due_date?->toDateString()))
+                    || $minor !== self::minorAmount($order ? $record->first_payment_amount : $record->recurring_amount)) {
+                    return false;
+                }
+            }
+
+            // An ordinary renewal is tied to exactly one current billing period.
+            if (! $order && (! $item->due_date || ! $record->next_due_date
+                || $item->due_date->toDateString() !== $record->next_due_date->toDateString())) {
+                return false;
+            }
+        }
+
+        return ! $order || ($order->services()->count() === count($seen['Hosting'])
+            && $order->domains()->count() === count($seen['Domain']));
+    }
+
     private function isManualScope(?string $reference): bool
     {
         // Settlement follows the issued reference, not today's checkout flag.
@@ -209,7 +352,8 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
         return match ($this->mode()) {
             FlutterwaveMode::TEST => $this->isTestInvoice($invoice),
             FlutterwaveMode::LIVE => ($reference === null || $this->acceptsReference($reference))
-                && ($this->isManualScope($reference) ? $this->isManualInvoice($invoice) : $this->isLiveInvoice($invoice)),
+                && ($this->isCommerceScope($reference) ? $this->isCommerceInvoice($invoice)
+                    : ($this->isManualScope($reference) ? $this->isManualInvoice($invoice) : $this->isLiveInvoice($invoice))),
             default => false,
         };
     }
@@ -223,6 +367,12 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
         $minor = self::minorAmount($invoice->amountDue());
         if ($this->mode() !== FlutterwaveMode::LIVE || ! $this->isEligibleInvoice($invoice, $reference)) {
             return false;
+        }
+        if ($this->isCommerceScope($reference)) {
+            return in_array(strtolower((string) $invoice->status), ['unpaid', 'overdue'], true)
+                && ! $invoice->transactions()->exists()
+                && $minor === self::minorAmount($invoice->total)
+                && FlutterwaveMode::commerceAmount($minor);
         }
         if ($this->isManualScope($reference)) {
             return in_array(strtolower((string) $invoice->status), ['unpaid', 'overdue'], true)
@@ -242,6 +392,9 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
         }
         if ($this->mode() === FlutterwaveMode::TEST) {
             return true;
+        }
+        if ($this->liveScope() === 'commerce') {
+            return $this->commerceCheckoutEnabled();
         }
         if ($this->liveScope() === 'manual') {
             return true;
@@ -293,8 +446,10 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
         $action = e(route($live ? 'cowebplus.flutterwave.live.capture' : 'cowebplus.flutterwave.capture', ['invoice' => $invoice->id]));
         $token = e(csrf_token());
         $display = e(number_format($invoice->amountDue(), 2, '.', ','));
-        $notice = $live ? 'Secure Flutterwave checkout — real money will be charged.' : 'Flutterwave sandbox — no real money.';
-        $button = $live ? 'Pay live' : 'Test payment';
+        $commerce = $live && $this->liveScope() === 'commerce';
+        $notice = $commerce ? 'Secure Flutterwave checkout. Your order or renewal will be fulfilled after payment is confirmed.'
+            : ($live ? 'Secure Flutterwave checkout — real money will be charged.' : 'Flutterwave sandbox — no real money.');
+        $button = $commerce ? 'Pay with Flutterwave' : ($live ? 'Pay live' : 'Test payment');
 
         return <<<HTML
 <div class="my-3">
@@ -358,8 +513,11 @@ HTML;
 
     private function reserveAttempt(Invoice $invoice, int $minor, string $mode): string
     {
-        $prefix = $mode === FlutterwaveMode::LIVE && $this->liveScope() === 'manual'
-            ? FlutterwaveMode::MANUAL_PREFIX : FlutterwaveMode::prefix($mode);
+        $prefix = $mode === FlutterwaveMode::LIVE ? match ($this->liveScope()) {
+            'manual' => FlutterwaveMode::MANUAL_PREFIX,
+            'commerce' => FlutterwaveMode::COMMERCE_PREFIX,
+            default => FlutterwaveMode::prefix($mode),
+        } : FlutterwaveMode::prefix($mode);
         $reference = $prefix.Str::uuid();
         DB::table('flutterwave_attempts')->insert([
             'reference' => $reference, 'invoice_id' => $invoice->id,

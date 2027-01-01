@@ -46,7 +46,8 @@ class PaymentService
      * @param  string|null  $transactionId  Gateway transaction reference (used for idempotency)
      * @param  float|null  $amount  Paid amount; null = remaining balance of the invoice
      * @param  array  $options  ['fees' => float, 'description' => string,
-     *                          'require_payable' => bool, 'expected_balance' => float]
+     *                          'require_payable' => bool, 'expected_balance' => float,
+     *                          'validate_invoice' => callable|null, 'defer_flutterwave_fulfilment' => bool]
      * @return array{success: bool, status: string, balance: float, duplicate?: bool}
      */
     public function applyPayment(Invoice $invoice, string $gateway, ?string $transactionId, ?float $amount = null, array $options = []): array
@@ -67,6 +68,11 @@ class PaymentService
 
                     return ['success' => true, 'status' => $invoice->status, 'balance' => $this->balance($invoice), 'duplicate' => true, 'paid_event' => false];
                 }
+            }
+
+            if (isset($options['validate_invoice']) && ! ($options['validate_invoice'])($invoice)) {
+                return ['success' => false, 'status' => $invoice->status,
+                    'balance' => $this->balance($invoice), 'paid_event' => false];
             }
 
             $status = strtolower((string) $invoice->status);
@@ -177,7 +183,18 @@ class PaymentService
 
         // Fire outside the DB transaction so listeners see committed state.
         if ($result['paid_event'] ?? false) {
-            event(new InvoicePaid($invoice->fresh(), $transactionId));
+            $paidEvent = new InvoicePaid($invoice->fresh(), $transactionId);
+            if ($gateway === 'flutterwave' && ($options['defer_flutterwave_fulfilment'] ?? false) === true) {
+                // The ledger is settled, but the operator must provision or
+                // renew linked services manually. Only the receipt is sent.
+                try {
+                    app(\App\Listeners\SendNotificationListener::class)->handleInvoicePaid($paidEvent);
+                } catch (\Throwable $e) {
+                    Log::error('Flutterwave paid receipt could not be dispatched', ['invoice_id' => $invoice->id]);
+                }
+            } else {
+                event($paidEvent);
+            }
         }
         if (($result['status'] ?? null) === InvoiceStatus::PartiallyPaid->value && ($result['success'] ?? false)) {
             run_hook('InvoicePartiallyPaid', [

@@ -157,6 +157,12 @@ class InvoiceGenerationService
             ->whereNotNull('next_due_date')
             ->where('next_due_date', '<=', $cutoff)
             ->where('amount', '>', 0)
+            // A paid renewal still awaiting staff fulfilment must not be billed twice.
+            ->whereDoesntHave('client.invoices', fn ($q) => $q
+                ->where('status', InvoiceStatus::Paid->value)
+                ->whereHas('items', fn ($i) => $i->where('type', 'Hosting')
+                    ->whereColumn('rel_id', 'services.id')
+                    ->whereColumn('due_date', 'services.next_due_date')))
             ->when($clientId !== null, fn ($q) => $q->where('client_id', $clientId))
             ->whereHas('client')
             ->whereDoesntHave('client.invoices', fn ($q) => $q
@@ -202,6 +208,12 @@ class InvoiceGenerationService
             ->whereNotNull('next_due_date')
             ->where('next_due_date', '<=', $cutoff)
             ->where('recurring_amount', '>', 0)
+            // A paid renewal still awaiting staff fulfilment must not be billed twice.
+            ->whereDoesntHave('client.invoices', fn ($q) => $q
+                ->where('status', InvoiceStatus::Paid->value)
+                ->whereHas('items', fn ($i) => $i->where('type', 'Domain')
+                    ->whereColumn('rel_id', 'domains.id')
+                    ->whereColumn('due_date', 'domains.next_due_date')))
             ->when($clientId !== null, fn ($q) => $q->where('client_id', $clientId))
             ->whereHas('client')
             ->whereDoesntHave('client.invoices', fn ($q) => $q

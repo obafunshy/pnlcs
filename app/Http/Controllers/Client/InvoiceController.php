@@ -183,7 +183,7 @@ class InvoiceController extends Controller
         // Switched on is not the same as ready: a gateway missing its keys is
         // not offered, or the customer picks it and the payment fails at the
         // last step.
-        $gateways = app(ModuleRegistry::class)->usableGateways();
+        $gateways = $this->invoiceGateways($invoice);
 
         if (empty($gateways)) {
             $gateways = ['banktransfer'];
@@ -297,11 +297,23 @@ class InvoiceController extends Controller
      * the invoice is priced for it (its fee line replaces the old one) and
      * the page opens on its form.
      */
+    private function invoiceGateways(Invoice $invoice): array
+    {
+        return array_values(array_filter(app(ModuleRegistry::class)->usableGateways(), function (string $gateway) use ($invoice) {
+            if ($gateway !== 'flutterwave') {
+                return true;
+            }
+            $module = app(\Modules\Gateways\Flutterwave\FlutterwaveModule::class);
+
+            return $module->isEnabled() && $module->isCheckoutInvoice($invoice);
+        }));
+    }
+
     public function choosePaymentMethod(Request $request, Invoice $invoice)
     {
         abort_if($invoice->client_id !== $this->getClientId(), 403);
 
-        $gateways = app(ModuleRegistry::class)->usableGateways() ?: ['banktransfer'];
+        $gateways = $this->invoiceGateways($invoice) ?: ['banktransfer'];
         $request->validate(['gateway' => ['required', 'string', \Illuminate\Validation\Rule::in($gateways)]]);
 
         app(PaymentFeeService::class)->price($invoice, (string) $request->input('gateway'));

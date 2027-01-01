@@ -128,9 +128,14 @@ class FlutterwaveSettlement
                 ]);
 
                 $amount = (int) $attempt->amount_minor / 100;
+                $commerce = FlutterwaveMode::isCommerceReference($ref);
                 $result = $this->payments->applyPayment($invoice, 'flutterwave', $transactionId, $amount, [
                     'require_payable' => true,
                     'expected_balance' => $amount,
+                    'defer_flutterwave_fulfilment' => $commerce,
+                    'validate_invoice' => $commerce
+                        ? fn (Invoice $locked) => $this->module->isPayableInvoice($locked, $ref)
+                        : null,
                     'description' => $live ? 'Flutterwave LIVE payment (gross; provider fees pending review)' : 'Flutterwave TEST payment',
                 ]);
 
