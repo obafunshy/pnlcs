@@ -186,7 +186,7 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
     public function isManualInvoice(Invoice $invoice): bool
     {
         return $this->isLiveInvoice($invoice)
-            && strtolower((string) $invoice->client?->status) === 'active'
+            && $invoice->client?->status === \App\Enums\ClientStatus::Active
             && ! $invoice->isProforma()
             && empty($invoice->source_invoice_id)
             && FlutterwaveMode::hasManualApproval((string) $invoice->notes)
