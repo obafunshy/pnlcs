@@ -8,7 +8,7 @@
 </div>
 
 <div class="alert alert-warning">
-    Sandbox only. Held payments will not be applied automatically. Review them in the Flutterwave test dashboard; refunds and credit adjustments are not enabled here.
+    {{ $live ? 'LIVE payments — real money.' : 'Sandbox only.' }} Held payments will not be applied automatically. Review them in the matching Flutterwave dashboard; refunds and credit adjustments are not enabled here.
 </div>
 
 <div class="card">
@@ -44,6 +44,7 @@
                         <td>
                             {{ match($review->review_reason) {
                                 'invoice_balance_changed' => 'Invoice already paid, closed or balance changed',
+                                'invoice_no_longer_eligible' => 'Invoice missing or its ownership, lines or currency changed',
                                 'provider_id_conflict' => 'Conflicting provider transaction ID',
                                 'provider_response_mismatch' => 'Provider payment details do not match',
                                 'ledger_mismatch' => 'Existing ledger row does not match',

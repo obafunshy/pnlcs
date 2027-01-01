@@ -6,6 +6,11 @@ use Illuminate\Support\ServiceProvider;
 
 class FlutterwaveServiceProvider extends ServiceProvider
 {
+    public function register(): void
+    {
+        $this->mergeConfigFrom(__DIR__.'/config/pilot.php', 'cowebplus_flutterwave');
+    }
+
     public function boot(): void
     {
         $this->loadRoutesFrom(__DIR__.'/routes.php');

@@ -4,6 +4,7 @@ namespace Modules\Gateways\Flutterwave;
 
 use App\Contracts\GatewayModuleInterface;
 use App\Contracts\ModuleConfigProviderInterface;
+use App\Models\Currency;
 use App\Models\GatewaySettings;
 use App\Models\Invoice;
 use App\Services\Module\ModuleRegistry;
@@ -33,8 +34,15 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
                 'name' => 'api_key',
                 'label' => 'Flutterwave V3 TEST secret key',
                 'type' => 'password',
-                'required' => true,
-                'description' => 'Use a FLWSECK_TEST- key only. Live keys are refused.',
+                'required' => app()->environment('local'),
+                'description' => 'Local sandbox only: FLWSECK_TEST-. Never enter a live key here.',
+            ],
+            [
+                'name' => 'live_api_key',
+                'label' => 'Flutterwave V3 LIVE secret key (production pilot only)',
+                'type' => 'password',
+                'required' => app()->environment('production'),
+                'description' => 'Separate FLWSECK- key. Live checkout is disabled until a specific pilot invoice and customer are approved in server configuration.',
             ],
         ];
     }
@@ -49,37 +57,85 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
         return ['kind' => 'none', 'required' => false, 'fields' => []];
     }
 
+    public function mode(): ?string
+    {
+        $console = app()->runningInConsole();
+
+        return FlutterwaveMode::context(
+            app()->environment(), (string) config('app.url'),
+            $console ? null : request()->getHost(),
+            ! $console && request()->isSecure(), (bool) config('app.debug')
+        );
+    }
+
     public function testKey(): ?string
     {
-        $url = parse_url((string) config('app.url'));
-        if (! app()->environment('local')
-            || ! is_array($url)
-            || ! in_array($url['scheme'] ?? '', ['http', 'https'], true)
-            || ! in_array($url['host'] ?? '', ['127.0.0.1', 'localhost'], true)
-            || (! app()->runningInConsole() && ! in_array(request()->getHost(), ['127.0.0.1', 'localhost'], true))) {
-            return null;
-        }
+        return $this->mode() === FlutterwaveMode::TEST ? $this->readKey(FlutterwaveMode::TEST, 'api_key') : null;
+    }
 
+    public function liveKey(): ?string
+    {
+        return $this->mode() === FlutterwaveMode::LIVE ? $this->readKey(FlutterwaveMode::LIVE, 'live_api_key') : null;
+    }
+
+    private function readKey(string $mode, string $setting): ?string
+    {
         $key = trim((string) GatewaySettings::where('gateway', 'flutterwave')
-            ->where('setting', 'api_key')->first()?->value);
+            ->where('setting', $setting)->first()?->value);
 
-        return str_starts_with($key, 'FLWSECK_TEST-') ? $key : null;
+        return FlutterwaveMode::acceptsKey($mode, $key) ? $key : null;
+    }
+
+    private function currentKey(): ?string
+    {
+        return match ($this->mode()) {
+            FlutterwaveMode::TEST => $this->testKey(),
+            FlutterwaveMode::LIVE => $this->liveKey(),
+            default => null,
+        };
+    }
+
+    public function referencePrefix(): ?string
+    {
+        $mode = $this->mode();
+
+        return $mode !== null ? FlutterwaveMode::prefix($mode) : null;
+    }
+
+    public function acceptsReference(string $ref): bool
+    {
+        $mode = $this->mode();
+
+        return $mode !== null && FlutterwaveMode::acceptsReference($mode, $ref);
     }
 
     public function isEnabled(): bool
     {
-        return $this->testKey() !== null
+        $mode = $this->mode();
+        if ($mode === FlutterwaveMode::LIVE
+            && (config('cowebplus_flutterwave.enabled') !== true
+                || config('mail.default') !== 'log'
+                || ! filter_var(config('cowebplus_flutterwave.invoice_id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]])
+                || ! filter_var(config('cowebplus_flutterwave.client_email'), FILTER_VALIDATE_EMAIL))) {
+            return false;
+        }
+
+        return $this->currentKey() !== null
             && in_array('flutterwave', app(ModuleRegistry::class)->usableGateways(), true);
     }
 
-    public function isTestInvoice(Invoice $invoice): bool
+    /** Stopping new live checkouts must not prevent recovering a received payment. */
+    public function canReconcile(): bool
     {
-        return strtolower((string) $invoice->client?->email) === self::TEST_EMAIL
-            && strtoupper((string) shop_currency_code()) === 'NGN'
+        return $this->mode() === FlutterwaveMode::LIVE ? $this->liveKey() !== null : $this->isEnabled();
+    }
+
+    private function manualNgnInvoice(Invoice $invoice): bool
+    {
+        return strtoupper((string) shop_currency_code()) === 'NGN'
             && strtoupper((string) ($invoice->source_currency ?: shop_currency_code())) === 'NGN'
             && strtoupper((string) ($invoice->billing_currency ?: 'NGN')) === 'NGN'
             && ! $invoice->isCreditNote()
-            // Only stand-alone manual test invoices, never service/domain/add-funds invoices.
             && $invoice->items()->exists()
             && ! $invoice->items()->where(function ($query) {
                 $query->whereNull('type')->orWhere('type', '!=', 'Other')
@@ -87,11 +143,75 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
             })->exists();
     }
 
+    public function isTestInvoice(Invoice $invoice): bool
+    {
+        return strtolower((string) $invoice->client?->email) === self::TEST_EMAIL
+            && $this->manualNgnInvoice($invoice);
+    }
+
     public function isPayableTestInvoice(Invoice $invoice): bool
     {
         return $this->isTestInvoice($invoice)
             && in_array(strtolower((string) $invoice->status), ['unpaid', 'overdue', 'partially_paid'], true)
             && self::minorAmount($invoice->amountDue()) !== null;
+    }
+
+    public function isLiveInvoice(Invoice $invoice): bool
+    {
+        $client = $invoice->client;
+        $email = strtolower(trim((string) $client?->email));
+
+        return $client !== null && filter_var($email, FILTER_VALIDATE_EMAIL) !== false
+            && $email !== self::TEST_EMAIL
+            && Currency::whereKey($client->currency_id)->value('code') === 'NGN'
+            && $this->manualNgnInvoice($invoice)
+            && empty($invoice->import_ref)
+            && strtolower((string) $invoice->payment_method) === 'flutterwave'
+            && (float) $invoice->credit === 0.0;
+    }
+
+    public function isEligibleInvoice(Invoice $invoice): bool
+    {
+        return match ($this->mode()) {
+            FlutterwaveMode::TEST => $this->isTestInvoice($invoice),
+            FlutterwaveMode::LIVE => $this->isLiveInvoice($invoice),
+            default => false,
+        };
+    }
+
+    public function isPayableInvoice(Invoice $invoice): bool
+    {
+        if ($this->mode() === FlutterwaveMode::TEST) {
+            return $this->isPayableTestInvoice($invoice);
+        }
+
+        $minor = self::minorAmount($invoice->amountDue());
+
+        return $this->mode() === FlutterwaveMode::LIVE
+            && $this->isLiveInvoice($invoice)
+            && in_array(strtolower((string) $invoice->status), ['unpaid', 'overdue', 'partially_paid'], true)
+            && $minor !== null && $minor <= FlutterwaveMode::PILOT_MAX_MINOR;
+    }
+
+    public function isCheckoutInvoice(Invoice $invoice): bool
+    {
+        if (! $this->isPayableInvoice($invoice)) {
+            return false;
+        }
+        if ($this->mode() === FlutterwaveMode::TEST) {
+            return true;
+        }
+
+        // Pilot is a new manual invoice with no prior payment or credit.
+        $minor = self::minorAmount($invoice->amountDue());
+
+        return ! $invoice->transactions()->exists()
+            && $minor === self::minorAmount($invoice->total)
+            && FlutterwaveMode::approvedPilot(
+                config('cowebplus_flutterwave.invoice_id'),
+                (string) config('cowebplus_flutterwave.client_email'),
+                (int) $invoice->id, (string) $invoice->client?->email, $minor
+            );
     }
 
     /** Converts an exact, positive two-decimal NGN amount to kobo. */
@@ -113,20 +233,23 @@ class FlutterwaveModule implements GatewayModuleInterface, ModuleConfigProviderI
 
     public function getPaymentForm(Invoice $invoice): string
     {
-        if (! $this->isEnabled() || ! $this->isPayableTestInvoice($invoice)) {
-            return '<p>Flutterwave is available only for the dedicated local NGN test invoice.</p>';
+        if (! $this->isEnabled() || ! $this->isCheckoutInvoice($invoice)) {
+            return '<p>Flutterwave checkout is not available for this invoice.</p>';
         }
 
-        $action = e(route('cowebplus.flutterwave.capture', ['invoice' => $invoice->id]));
+        $live = $this->mode() === FlutterwaveMode::LIVE;
+        $action = e(route($live ? 'cowebplus.flutterwave.live.capture' : 'cowebplus.flutterwave.capture', ['invoice' => $invoice->id]));
         $token = e(csrf_token());
         $display = e(number_format($invoice->amountDue(), 2, '.', ','));
+        $notice = $live ? 'Flutterwave live pilot — real money will be charged.' : 'Flutterwave sandbox — no real money.';
+        $button = $live ? 'Pay live' : 'Test payment';
 
         return <<<HTML
 <div class="my-3">
-    <p>Flutterwave sandbox — no real money.</p>
+    <p>{$notice}</p>
     <form method="POST" action="{$action}">
         <input type="hidden" name="_token" value="{$token}">
-        <button type="submit" class="btn btn-primary w-100">Test payment: NGN {$display}</button>
+        <button type="submit" class="btn btn-primary w-100">{$button}: NGN {$display}</button>
     </form>
 </div>
 HTML;
@@ -134,10 +257,15 @@ HTML;
 
     public function capture(Invoice $invoice, float $amount, array $params = []): array
     {
-        $key = $this->testKey();
-        if ($key === null || ! $this->isEnabled() || ! $this->isPayableTestInvoice($invoice)
-            || ($params['local_test_checkout'] ?? false) !== true) {
-            return ['success' => false, 'message' => 'Flutterwave local test checkout is unavailable.'];
+        $mode = $this->mode();
+        $key = $this->currentKey();
+        $allowedRoute = match ($mode) {
+            FlutterwaveMode::TEST => ($params['local_test_checkout'] ?? false) === true,
+            FlutterwaveMode::LIVE => ($params['live_pilot_checkout'] ?? false) === true,
+            default => false,
+        };
+        if ($key === null || ! $this->isEnabled() || ! $this->isCheckoutInvoice($invoice) || ! $allowedRoute) {
+            return ['success' => false, 'message' => 'Flutterwave checkout is unavailable for this invoice.'];
         }
 
         $minor = self::minorAmount($amount);
@@ -145,7 +273,40 @@ HTML;
             return ['success' => false, 'message' => 'Invoice balance changed. Reload the invoice.'];
         }
 
-        $reference = 'CWS-PNLCS-T-'.Str::uuid();
+        if ($mode === FlutterwaveMode::TEST) {
+            return $this->startCheckout($invoice, $minor, $key, $mode);
+        }
+
+        // One live checkout per approved invoice, including uncertain starts.
+        // Do not create a replacement link while money could still arrive.
+        try {
+            // Serialize reservation on the invoice row; do not rely on an
+            // in-memory cache lock or hold a DB transaction over an HTTP call.
+            $reserved = DB::transaction(function () use ($invoice, $minor, $mode) {
+                $fresh = Invoice::whereKey($invoice->id)->lockForUpdate()->first();
+                if (! $fresh || ! $this->isEnabled() || ! $this->isCheckoutInvoice($fresh)
+                    || self::minorAmount($fresh->amountDue()) !== $minor) {
+                    return ['success' => false, 'message' => 'Pilot invoice changed. Checkout was not started.'];
+                }
+                if (DB::table('flutterwave_attempts')->where('invoice_id', $fresh->id)
+                    ->where('reference', 'like', FlutterwaveMode::prefix(FlutterwaveMode::LIVE).'%')->exists()) {
+                    return ['success' => false, 'message' => 'A live checkout already exists. Ask Cowebplus to reconcile it before paying again.'];
+                }
+
+                return ['success' => true, 'invoice' => $fresh, 'ref' => $this->reserveAttempt($fresh, $minor, $mode)];
+            });
+
+            return $reserved['success']
+                ? $this->startCheckout($reserved['invoice'], $minor, $key, $mode, $reserved['ref'])
+                : $reserved;
+        } catch (\Throwable) {
+            return ['success' => false, 'message' => 'Checkout could not be confirmed. Do not retry until Cowebplus has reviewed it.'];
+        }
+    }
+
+    private function reserveAttempt(Invoice $invoice, int $minor, string $mode): string
+    {
+        $reference = FlutterwaveMode::prefix($mode).Str::uuid();
         DB::table('flutterwave_attempts')->insert([
             'reference' => $reference, 'invoice_id' => $invoice->id,
             'client_id' => $invoice->client_id, 'amount_minor' => $minor,
@@ -153,25 +314,35 @@ HTML;
             'created_at' => now(), 'updated_at' => now(),
         ]);
 
+        return $reference;
+    }
+
+    private function startCheckout(Invoice $invoice, int $minor, string $key, string $mode, ?string $reservedRef = null): array
+    {
+        $live = $mode === FlutterwaveMode::LIVE;
+        $reference = $reservedRef ?? $this->reserveAttempt($invoice, $minor, $mode);
+
         try {
+            $payload = [
+                'tx_ref' => $reference,
+                'amount' => number_format($minor / 100, 2, '.', ''),
+                'currency' => 'NGN',
+                'redirect_url' => rtrim((string) config('app.url'), '/').($live ? '/gateway/flutterwave/live-return' : '/gateway/flutterwave/test-return'),
+                'customer' => $live
+                    ? ['email' => (string) $invoice->client->email, 'name' => trim($invoice->client->first_name.' '.$invoice->client->last_name)]
+                    : ['email' => self::TEST_EMAIL, 'name' => 'PNLCS Test Customer'],
+                'customizations' => ['title' => $live ? 'Cowebplus Solutions' : 'Cowebplus PNLCS TEST'],
+            ];
+            if ($live) {
+                $payload['configuration'] = ['session_duration' => 30, 'max_retry_attempt' => 1];
+            }
             $response = Http::withToken($key)->acceptJson()->asJson()
                 ->withOptions(['allow_redirects' => false])->connectTimeout(5)->timeout(15)
-                ->post(self::API.'/payments', [
-                    'tx_ref' => $reference,
-                    'amount' => number_format($minor / 100, 2, '.', ''),
-                    'currency' => 'NGN',
-                    'redirect_url' => rtrim((string) config('app.url'), '/').'/gateway/flutterwave/test-return',
-                    'customer' => ['email' => self::TEST_EMAIL, 'name' => 'PNLCS Test Customer'],
-                    'customizations' => ['title' => 'Cowebplus PNLCS TEST'],
-                ]);
+                ->post(self::API.'/payments', $payload);
 
             $link = $response->json('data.link');
-            $parts = is_string($link) ? parse_url($link) : false;
             if ($response->successful() && $response->json('status') === 'success'
-                && is_array($parts) && ($parts['scheme'] ?? '') === 'https'
-                && ($parts['host'] ?? '') === 'checkout-v2.dev-flutterwave.com'
-                && ! isset($parts['user']) && ! isset($parts['pass'])
-                && (! isset($parts['port']) || $parts['port'] === 443)) {
+                && FlutterwaveMode::acceptsCheckoutLink($mode, $link)) {
                 DB::table('flutterwave_attempts')->where('reference', $reference)
                     ->update(['status' => 'checkout_created', 'updated_at' => now()]);
 
@@ -184,12 +355,14 @@ HTML;
         DB::table('flutterwave_attempts')->where('reference', $reference)
             ->update(['status' => 'start_uncertain', 'updated_at' => now()]);
 
-        return ['success' => false, 'message' => 'Could not start the test checkout. No payment recorded.'];
+        return ['success' => false, 'message' => $live
+            ? 'Live checkout could not be confirmed. Do not pay again until Cowebplus reviews it.'
+            : 'Could not start the test checkout. No payment recorded.'];
     }
 
     /**
      * Confirm the same invariant for both verification endpoints. Return the
-     * canonical provider id only for an exact, successful sandbox payment.
+     * canonical provider id only for an exact, successful payment.
      */
     private function confirmedId(array $payload, object $attempt): ?string
     {
@@ -215,7 +388,7 @@ HTML;
     public function verify(string $id, object $attempt): bool
     {
         $key = $this->testKey();
-        if ($key === null || ! preg_match('/\A[1-9][0-9]{0,29}\z/', $id)) {
+        if ($key === null || ! $this->acceptsReference((string) $attempt->reference) || ! preg_match('/\A[1-9][0-9]{0,29}\z/', $id)) {
             return false;
         }
 
@@ -241,8 +414,8 @@ HTML;
      */
     public function verifyByReference(object $attempt): array
     {
-        $key = $this->testKey();
-        if ($key === null || ! preg_match('/\ACWS-PNLCS-T-[0-9a-f-]{36}\z/', $attempt->reference)) {
+        $key = $this->currentKey();
+        if ($key === null || ! $this->acceptsReference((string) $attempt->reference)) {
             return ['status' => 'blocked'];
         }
 
@@ -283,11 +456,11 @@ HTML;
 
     public function refund(string $transactionId, float $amount): array
     {
-        return ['success' => false, 'message' => 'Refunds are not enabled in this local test release.'];
+        return ['success' => false, 'message' => 'Automatic Flutterwave refunds are not enabled. Review the transaction with Cowebplus.'];
     }
 
     public function processWebhook(array $data): array
     {
-        return ['success' => false, 'response' => 'Webhooks disabled in local test release', 'http_status' => 503];
+        return ['success' => false, 'response' => 'Flutterwave webhooks disabled; verify by stored checkout reference', 'http_status' => 503];
     }
 }

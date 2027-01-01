@@ -26,18 +26,24 @@ class FlutterwaveSettlement
      */
     public function reconcile(string $ref, ?string $id = null, bool $apply = false): string
     {
-        if (! $this->module->isEnabled() || ! preg_match('/\ACWS-PNLCS-T-[0-9a-f-]{36}\z/', $ref)) {
+        $mode = $this->module->mode();
+        $live = $mode === FlutterwaveMode::LIVE;
+        if (! $this->module->canReconcile() || ! $this->module->acceptsReference($ref)
+            || ($live && $id !== null)) {
             return 'blocked';
         }
 
         try {
-            return Cache::lock('flutterwave-test-'.$ref, 120)->block(5, function () use ($ref, $id, $apply) {
+            return Cache::lock('flutterwave-'.$mode.'-'.$ref, 120)->block(5, function () use ($ref, $id, $apply, $mode, $live) {
                 $attempt = DB::table('flutterwave_attempts')->where('reference', $ref)->first();
                 $invoice = $attempt ? Invoice::find($attempt->invoice_id) : null;
 
-                if (! $attempt || ! $invoice || ! $this->module->isTestInvoice($invoice)
-                    || (int) $attempt->client_id !== (int) $invoice->client_id
-                    || $attempt->currency !== 'NGN' || (int) $attempt->amount_minor <= 0) {
+                if (! $attempt || $attempt->currency !== 'NGN' || (int) $attempt->amount_minor <= 0) {
+                    return 'blocked';
+                }
+
+                if (! $live && (! $invoice || ! $this->module->isTestInvoice($invoice)
+                    || (int) $attempt->client_id !== (int) $invoice->client_id)) {
                     return 'blocked';
                 }
 
@@ -60,6 +66,13 @@ class FlutterwaveSettlement
                     return 'not_confirmed';
                 }
 
+                // A successful live payment on a deleted/changed invoice is
+                // held, not lost and never turned into automatic credit.
+                if (! $invoice || (int) $attempt->client_id !== (int) $invoice->client_id
+                    || ! $this->module->isEligibleInvoice($invoice)) {
+                    return $this->hold($ref, $id, 'invoice_no_longer_eligible', $apply);
+                }
+
                 // Verify against the same local reference even on retries.
                 if ($attempt->provider_transaction_id !== null && (string) $attempt->provider_transaction_id !== $id) {
                     return $this->hold($ref, $id, 'provider_id_conflict', $apply);
@@ -69,7 +82,7 @@ class FlutterwaveSettlement
                     return $this->hold($ref, $id, 'provider_id_conflict', $apply);
                 }
 
-                $transactionId = 'test:'.$id;
+                $transactionId = $mode.':'.$id;
                 $existing = Transaction::where('gateway', 'flutterwave')
                     ->where('transaction_id', $transactionId)->first();
 
@@ -90,11 +103,11 @@ class FlutterwaveSettlement
                     return 'already_recorded';
                 }
 
-                // Never silently turn a changed/closed test invoice into credit.
+                // Never silently turn a changed/closed invoice into credit.
                 if ($attempt->status === 'recorded') {
                     return $this->hold($ref, $id, 'recorded_ledger_missing', $apply);
                 }
-                if (! $this->module->isPayableTestInvoice($invoice)
+                if (! $this->module->isPayableInvoice($invoice)
                     || FlutterwaveModule::minorAmount($invoice->amountDue()) !== (int) $attempt->amount_minor) {
                     return $this->hold($ref, $id, 'invoice_balance_changed', $apply);
                 }
@@ -113,7 +126,7 @@ class FlutterwaveSettlement
                 $result = $this->payments->applyPayment($invoice, 'flutterwave', $transactionId, $amount, [
                     'require_payable' => true,
                     'expected_balance' => $amount,
-                    'description' => 'Flutterwave TEST payment',
+                    'description' => $live ? 'Flutterwave LIVE payment (gross; provider fees pending review)' : 'Flutterwave TEST payment',
                 ]);
 
                 if (! ($result['success'] ?? false)) {

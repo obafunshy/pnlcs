@@ -9,16 +9,19 @@ class ReconcileFlutterwaveCommand extends Command
 {
     protected $signature = 'flutterwave:reconcile
         {--invoice= : Limit to one local invoice ID}
+        {--live : Explicitly permit lookup of production pilot attempts}
         {--limit=25 : Maximum attempts to check (1-100)}
         {--include-recorded : Reverify completed attempts for a specific invoice}
-        {--apply : Record exactly verified test payments; default is preview}';
+        {--apply : Record exactly verified payments; default is preview}';
 
-    protected $description = 'Reconcile local Flutterwave sandbox attempts by their own reference';
+    protected $description = 'Reconcile Flutterwave attempts by their own mode-specific reference';
 
     public function handle(FlutterwaveModule $module, FlutterwaveSettlement $settlement): int
     {
-        if (! $module->isEnabled()) {
-            $this->error('STOP: Enabled local Flutterwave test configuration required.');
+        $mode = $module->mode();
+        $live = $mode === FlutterwaveMode::LIVE;
+        if ($mode === null || ! $module->canReconcile() || $live !== (bool) $this->option('live')) {
+            $this->error('STOP: Local test configuration, or production live key and explicit --live, required.');
 
             return self::FAILURE;
         }
@@ -29,13 +32,13 @@ class ReconcileFlutterwaveCommand extends Command
         $apply = (bool) $this->option('apply');
 
         if ($limit === false || ($invoice !== null && ! preg_match('/\A[1-9][0-9]*\z/', (string) $invoice))
-            || ($includeRecorded && $invoice === null)) {
-            $this->error('Invalid options. --include-recorded requires --invoice.');
+            || ($includeRecorded && $invoice === null) || ($live && $apply && $invoice === null)) {
+            $this->error('Invalid options. --include-recorded and live --apply require --invoice.');
 
             return self::FAILURE;
         }
 
-        $query = DB::table('flutterwave_attempts')->where('reference', 'like', 'CWS-PNLCS-T-%');
+        $query = DB::table('flutterwave_attempts')->where('reference', 'like', FlutterwaveMode::prefix($mode).'%');
         if ($invoice !== null) {
             $query->where('invoice_id', $invoice);
         }
@@ -49,7 +52,7 @@ class ReconcileFlutterwaveCommand extends Command
         }
 
         $attempts = $query->orderBy('id')->limit($limit)->get(['id', 'invoice_id', 'reference']);
-        $this->info($apply ? 'APPLY: LOCAL SANDBOX ONLY' : 'PREVIEW: no payment data will be changed.');
+        $this->info($apply ? ($live ? 'APPLY: PRODUCTION LIVE PILOT (REAL MONEY)' : 'APPLY: LOCAL SANDBOX ONLY') : 'PREVIEW: no payment data will be changed.');
         $counts = [];
         foreach ($attempts as $attempt) {
             $result = $settlement->reconcile($attempt->reference, null, $apply);
