@@ -74,7 +74,11 @@
     $isPanelica = (($service->server?->type ?? $service->product?->server_type ?? '') === 'panelica');
     // Login to panel: Panelica, and any other module that can hand out a sign-in link (ssoLogin).
     $panelModule = $service->server_id ? app(\App\Services\ProvisioningService::class)->resolveModule($service) : null;
-    $canPanelLogin = $isPanelica || ($panelModule && method_exists($panelModule, 'ssoLogin'));
+    $isCPanel = $panelModule instanceof \Modules\Servers\CPanel\CPanelModule;
+    $cpanelPublicHost = $isCPanel ? $panelModule->publicPanelHost($service) : null;
+    $canPanelLogin = $isCPanel
+        ? $panelModule->canSsoLogin($service)
+        : ($isPanelica || ($panelModule && method_exists($panelModule, 'ssoLogin')));
     // The usage strip, for every module that reports live usage (Panelica,
     // HestiaCP, aaPanel), not only Panelica. A module that declares its
     // metrics, on its manifest or through the legacy interface, gets the
@@ -127,7 +131,11 @@
     </div>
     @if($st === 'active')
     <div class="sv-hact">
-        @if($canPanelLogin)<a href="{{ route('client.services.login', $service) }}" target="_blank" rel="noopener" class="sv-b sv-b-solid"><i class="ri-external-link-line"></i>{{ __('client.services.login_to_panel') }}</a>@endif
+        @if($canPanelLogin && $isCPanel)
+        <form method="POST" action="{{ route('client.services.login', $service) }}" target="_blank" rel="noopener noreferrer">@csrf
+            <button type="submit" class="sv-b sv-b-solid"><i class="ri-external-link-line"></i>Login to cPanel</button>
+        </form>
+        @elseif($canPanelLogin)<a href="{{ route('client.services.login', $service) }}" target="_blank" rel="noopener" class="sv-b sv-b-solid"><i class="ri-external-link-line"></i>{{ __('client.services.login_to_panel') }}</a>@endif
         @if($upgradeOffered ?? true)<a href="{{ route('client.services.upgrade', $service) }}" class="sv-b sv-b-glass"><i class="ri-arrow-up-down-line"></i>{{ __('client.services.upgrade_downgrade') }}</a>@endif
         <a href="{{ route('client.services.cancel', $service) }}" class="sv-b sv-b-glass"><i class="ri-close-circle-line"></i>{{ __('client.services.request_cancellation') }}</a>
     </div>
@@ -286,13 +294,13 @@
                  business. The customer is shown their own server's address instead (#322). --}}
             @php($onHypervisor = strtolower((string) $service->server?->type) === 'proxmox')
             @unless($onHypervisor)
-            <li><span class="k">{{ __('client.services.server') }}</span><span class="v">{{ $service->server->name ?? '—' }}</span></li>
+            <li><span class="k">{{ __('client.services.server') }}</span><span class="v">{{ $cpanelPublicHost ? \Modules\Servers\CPanel\CPanelSso::SERVER_LABEL : ($service->server->name ?? '—') }}</span></li>
             @endunless
             <li><span class="k">{{ __('client.services.username') }}</span><span class="v"><span class="sv-code">{{ $service->username ?? '—' }}</span></span></li>
             @if($onHypervisor)
             @if($service->primaryIp())<li><span class="k">{{ __('client.services.ip_address') }}</span><span class="v"><span class="sv-code">{{ $service->primaryIp() }}</span></span></li>@endif
             @else
-            @if($service->server?->hostname)<li><span class="k">{{ __('client.services.hostname') }}</span><span class="v">{{ $service->server->hostname }}</span></li>@endif
+            @if($service->server?->hostname)<li><span class="k">{{ __('client.services.hostname') }}</span><span class="v">{{ $cpanelPublicHost ?? $service->server->hostname }}</span></li>@endif
             @if($service->server?->ip_address)<li><span class="k">{{ __('client.services.ip_address') }}</span><span class="v"><span class="sv-code">{{ $service->server->ip_address }}</span></span></li>@endif
             @endif
         </ul>

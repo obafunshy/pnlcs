@@ -250,6 +250,101 @@ class CPanelModule extends AbstractServerModule implements ModuleConfigProviderI
     // Interface implementation
     // -------------------------------------------------------------------------
 
+    /** The public alias is never used for WHM authentication. */
+    public function publicPanelHost(Service $service): ?string
+    {
+        $server = $service->server;
+
+        return $server && (int) $service->server_id === CPanelSso::SERVER_ID
+            && (int) $server->id === CPanelSso::SERVER_ID
+            && $server->type === 'cpanel'
+            && $server->hostname === CPanelSso::WHM_HOST
+            && (int) ($server->port ?: 2087) === 2087
+            ? CPanelSso::PANEL_HOST : null;
+    }
+
+    /** Local-only availability check, also used by the customer-facing button. */
+    public function canSsoLogin(Service $service): bool
+    {
+        $pilot = (int) config('cowebplus_cpanel.pilot_client_id', 2);
+        $username = (string) $service->username;
+        $domain = strtolower(rtrim((string) $service->domain, '.'));
+        $recorded = $this->getModuleData($service)['cpanel_username'] ?? $username;
+        $clientStatus = $service->client?->status;
+
+        return (bool) config('cowebplus_cpanel.sso_enabled', false)
+            && ($pilot === 0 || (int) $service->client_id === $pilot)
+            && (string) $service->status === 'active'
+            && ($clientStatus === \App\Enums\ClientStatus::Active || $clientStatus === 'active')
+            && $this->publicPanelHost($service) !== null
+            && $service->server->active && ! $service->server->disabled
+            && CPanelSso::usernameValid($username)
+            && $recorded === $username
+            && str_contains($domain, '.')
+            && filter_var($domain, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) !== false;
+    }
+
+    public function ssoLogin(Service $service): array
+    {
+        $failure = fn () => $this->buildResult(false, __('messages.error.panel_login_unavailable'));
+
+        try {
+            if (! $this->canSsoLogin($service)) {
+                return $failure();
+            }
+
+            $server = $service->server;
+            $username = (string) $service->username;
+            $domain = strtolower(rtrim((string) $service->domain, '.'));
+            $reseller = (string) $server->username;
+
+            // Do not allow a reseller/root login, a password fallback, or a
+            // cPanel account also assigned to a different live client.
+            if (! CPanelSso::usernameValid($reseller) || $username === $reseller
+                || trim((string) $server->access_hash) === ''
+                || Service::where('server_id', $server->id)
+                    ->where('client_id', '!=', $service->client_id)
+                    ->whereIn('status', ['active', 'suspended', 'pending'])
+                    ->where(fn ($q) => $q->where('username', $username)->orWhere('domain', $domain))
+                    ->exists()) {
+                return $failure();
+            }
+
+            // The regular provisioning transport may allow a self-signed
+            // certificate and log response bodies. This credential-bearing
+            // endpoint must always verify TLS, refuse redirects, and never
+            // log the API response, exception details or login URL.
+            $http = Http::withHeaders(['Authorization' => $this->authHeader($server)])
+                ->withOptions(['verify' => true, 'allow_redirects' => false])
+                ->timeout(20);
+            $base = 'https://'.CPanelSso::WHM_HOST.':2087/json-api/';
+
+            $account = $http->get($base.'accountsummary', ['api.version' => 1, 'user' => $username]);
+            $summary = $account->json();
+            if (! $account->successful() || (int) ($summary['metadata']['result'] ?? 0) !== 1
+                || ! is_array($summary['data'] ?? null)
+                || ! CPanelSso::accountMatches($summary['data'], $username, $domain, $reseller)) {
+                return $failure();
+            }
+
+            $response = $http->get($base.'create_user_session', [
+                'api.version' => 1, 'user' => $username, 'service' => 'cpaneld',
+            ]);
+            $json = $response->json();
+            if (! $response->successful() || (int) ($json['metadata']['result'] ?? 0) !== 1
+                || ! is_array($json['data'] ?? null)) {
+                return $failure();
+            }
+
+            $url = CPanelSso::brandedUrl($json['data'], $username);
+
+            return $url === null ? $failure() : $this->buildResult(true, 'cPanel session created.', ['url' => $url]);
+        } catch (\Throwable) {
+            // Only a generic customer-safe error, never a raw response/token.
+            return $failure();
+        }
+    }
+
     public function create(Service $service): array
     {
         $server = $this->getServer($service);

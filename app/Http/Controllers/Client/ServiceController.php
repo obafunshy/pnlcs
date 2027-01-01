@@ -291,6 +291,20 @@ class ServiceController extends Controller
             return back()->with('error', __('messages.error.panel_login_unavailable'));
         }
 
+        // cPanel creates a password-equivalent session: only a deliberate,
+        // CSRF-protected POST may request one, never a prefetched GET link.
+        if ($module instanceof \Modules\Servers\CPanel\CPanelModule) {
+            abort_unless(request()->isMethod('post'), 405);
+            $result = $module->ssoLogin($service);
+            if (($result['success'] ?? false) && ! empty($result['data']['url'])) {
+                return redirect()->away($result['data']['url'])
+                    ->header('Cache-Control', 'no-store, private')
+                    ->header('Referrer-Policy', 'no-referrer');
+            }
+
+            return back()->with('error', __('messages.error.panel_login_unavailable'));
+        }
+
         $result = $module->ssoLogin($service);
         if (($result['success'] ?? false) && ! empty($result['data']['url'])) {
             $url = (string) $result['data']['url'];

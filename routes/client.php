@@ -154,7 +154,7 @@ Route::prefix('client')->name('client.')->middleware(['banned.ip', 'client.permi
         // Services
         Route::get('services', [ServiceController::class, 'index'])->name('services.index');
         Route::get('services/{service}', [ServiceController::class, 'show'])->name('services.show');
-        Route::get('services/{service}/login', [ServiceController::class, 'loginToPanel'])->name('services.login');
+        Route::match(['get', 'post'], 'services/{service}/login', [ServiceController::class, 'loginToPanel'])->middleware('throttle:10,1')->name('services.login');
         Route::get('services/{service}/usage', [ServiceController::class, 'usage'])->name('services.usage');
         // A button the service's module offers the customer (clientFunctions()).
         Route::post('services/{service}/module/{function}', [ServiceController::class, 'moduleFunction'])
