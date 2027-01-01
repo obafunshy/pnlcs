@@ -7,7 +7,7 @@ final class FlutterwaveMode
 {
     public const TEST = 'test';
     public const LIVE = 'live';
-    public const LIVE_URL = 'https://billing.cowebplus.com';
+    public const LIVE_URL = 'https://billing.cowebplussolutions.com';
     public const PILOT_MAX_MINOR = 100000; // NGN 1,000.00 — one approved invoice.
 
     public static function context(string $environment, string $url, ?string $host, bool $secure, bool $debug): ?string
@@ -25,7 +25,7 @@ final class FlutterwaveMode
 
         if ($environment === 'production' && ! $debug
             && rtrim($url, '/') === self::LIVE_URL
-            && ($host === null || ($host === 'billing.cowebplus.com' && $secure))) {
+            && ($host === null || ($host === 'billing.cowebplussolutions.com' && $secure))) {
             return self::LIVE;
         }
 

@@ -17,9 +17,9 @@ function check(bool $condition, string $message): void {
 
 $url = Mode::LIVE_URL;
 check(Mode::context('local','http://localhost:8000','localhost',false,true) === 'test','local sandbox');
-check(Mode::context('production',$url,'billing.cowebplus.com',true,false) === 'live','exact live context');
+check(Mode::context('production',$url,'billing.cowebplussolutions.com',true,false) === 'live','exact live context');
 check(Mode::context('production',$url,null,false,false) === 'live','production CLI recovery');
-check(Mode::context('production',$url,'billing.cowebplus.com',false,false) === null,'HTTP blocked');
+check(Mode::context('production',$url,'billing.cowebplussolutions.com',false,false) === null,'HTTP blocked');
 check(Mode::context('production',$url,'other.example',true,false) === null,'wrong host blocked');
 check(Mode::context('production','https://other.example',null,false,false) === null,'wrong APP_URL blocked');
 check(Mode::context('production',$url,null,false,true) === null,'debug production blocked');
